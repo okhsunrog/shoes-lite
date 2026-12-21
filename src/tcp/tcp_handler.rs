@@ -7,11 +7,15 @@ use crate::address::{NetLocation, ResolvedLocation};
 use crate::async_stream::{AsyncMessageStream, AsyncStream, AsyncTargetedMessageStream};
 use crate::client_proxy_selector::ClientProxySelector;
 
+/// Resolves when a previously authorized transfer must stop.
+pub type Revocation = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
 pub enum TcpServerSetupResult {
     /// Transfer owned and cancelled by the connection task.
     Session(std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>),
     TcpForward {
         remote_location: NetLocation,
+        revocation: Option<Revocation>,
         stream: Box<dyn AsyncStream>,
         need_initial_flush: bool,
         /// Response to write to the server stream after connection to remote location succeeds
@@ -24,6 +28,7 @@ pub enum TcpServerSetupResult {
     BidirectionalUdp {
         need_initial_flush: bool,
         remote_location: NetLocation,
+        revocation: Option<Revocation>,
         stream: Box<dyn AsyncMessageStream>,
         /// The proxy selector to use for routing this connection
         proxy_selector: Arc<ClientProxySelector>,

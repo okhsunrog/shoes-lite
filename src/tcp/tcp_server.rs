@@ -129,7 +129,7 @@ where
         setup_server_stream(stream, server_handler),
     );
 
-    let setup_result = match setup_server_stream_future.await {
+    let mut setup_result = match setup_server_stream_future.await {
         Ok(Ok(r)) => r,
         Ok(Err(e)) => {
             return Err(std::io::Error::new(
@@ -145,8 +145,30 @@ where
         }
     };
 
+    let revocation = match &mut setup_result {
+        TcpServerSetupResult::TcpForward { revocation, .. }
+        | TcpServerSetupResult::BidirectionalUdp { revocation, .. } => revocation.take(),
+        _ => None,
+    };
+    let forward = forward_stream(setup_result, resolver);
+    if let Some(revoked) = revocation {
+        tokio::select! {
+            biased;
+            _ = revoked => Err(std::io::ErrorKind::PermissionDenied.into()),
+            result = forward => result,
+        }
+    } else {
+        forward.await
+    }
+}
+
+async fn forward_stream(
+    setup_result: TcpServerSetupResult,
+    resolver: Arc<dyn Resolver>,
+) -> std::io::Result<()> {
     match setup_result {
         TcpServerSetupResult::TcpForward {
+            revocation: _,
             remote_location,
             stream: mut server_stream,
             need_initial_flush: server_need_initial_flush,
@@ -215,6 +237,7 @@ where
             Ok(())
         }
         TcpServerSetupResult::BidirectionalUdp {
+            revocation: _,
             remote_location,
             stream: server_stream,
             need_initial_flush: server_need_initial_flush,

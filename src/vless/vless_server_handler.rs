@@ -187,6 +187,7 @@ impl TcpServerHandler for VlessTcpServerHandler {
 
                 Ok(TcpServerSetupResult::TcpForward {
                     remote_location,
+                    revocation: None,
                     stream: server_stream,
                     need_initial_flush: false,
                     connection_success_response: Some(
@@ -221,6 +222,7 @@ impl TcpServerHandler for VlessTcpServerHandler {
 
                 Ok(TcpServerSetupResult::BidirectionalUdp {
                     remote_location,
+                    revocation: None,
                     stream: Box::new(vless_stream),
                     need_initial_flush: false,
                     proxy_selector: self.proxy_selector.clone(),
@@ -241,7 +243,7 @@ pub async fn setup_custom_tls_vision_vless_server_stream<IO>(
     mut tls_stream: CryptoTlsStream<IO>,
     authenticator: &dyn VlessAuthenticator,
     udp_enabled: bool,
-    proxy_selector: Arc<ClientProxySelector>,
+    mut proxy_selector: Arc<ClientProxySelector>,
     resolver: &Arc<dyn Resolver>,
     fallback: Option<NetLocation>,
 ) -> std::io::Result<TcpServerSetupResult>
@@ -295,72 +297,73 @@ where
     let instruction = stream_reader.read_u8(&mut tls_stream).await?;
 
     match instruction {
-        COMMAND_TCP => {
-            if flow != XTLS_VISION_FLOW {
-                return Err(std::io::Error::other("expected vision flow for TCP"));
-            }
-
-            debug!("Parsing remote location...");
-            let remote_location =
-                parse_remote_location_from_reader(&mut stream_reader, &mut tls_stream).await?;
-            debug!("Remote location parsed: {}", remote_location);
-            let unparsed_data = stream_reader.unparsed_data();
-
-            debug!("Creating VISION stream (Custom TLS) for flow: {}", flow);
-            let flow_stream: Box<dyn AsyncStream> = Box::new(VisionStream::new_server(
-                tls_stream,
-                user_uuid,
-                unparsed_data,
-            )?);
-
-            let stream: Box<dyn AsyncStream> =
-                if let Some(limiter) = authenticator.get_limiter(&user_uuid) {
-                    Box::new(LimitedStream::new(flow_stream, limiter))
-                } else {
-                    flow_stream
-                };
-
-            Ok(TcpServerSetupResult::TcpForward {
-                remote_location,
-                stream,
-                need_initial_flush: false,
-                connection_success_response: None, // VisionStream will send VLESS response with first write
-                initial_remote_data: None,         // Data fed to VisionStream instead
-                proxy_selector: proxy_selector.clone(),
-            })
+        COMMAND_TCP if flow != XTLS_VISION_FLOW => {
+            return Err(std::io::Error::other("expected vision flow for TCP"));
         }
-        COMMAND_UDP => {
-            if !udp_enabled {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "UDP not enabled",
-                ));
-            }
-
-            debug!("Parsing remote location...");
-            let remote_location =
-                parse_remote_location_from_reader(&mut stream_reader, &mut tls_stream).await?;
-            debug!("Remote location parsed: {}", remote_location);
-            let unparsed_data = stream_reader.unparsed_data();
-
-            tls_stream.allow_streaming_reads();
-            write_all(&mut tls_stream, SERVER_RESPONSE_HEADER).await?;
-            let mut vless_stream = VlessMessageStream::new(tls_stream)
-                .with_limiter(authenticator.get_limiter(&user_uuid));
-            if !unparsed_data.is_empty() {
-                vless_stream.feed_initial_read_data(unparsed_data)?;
-            }
-
-            Ok(TcpServerSetupResult::BidirectionalUdp {
-                remote_location,
-                stream: Box::new(vless_stream),
-                need_initial_flush: false,
-                proxy_selector: proxy_selector.clone(),
-            })
+        COMMAND_UDP if !udp_enabled => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "UDP not enabled",
+            ));
         }
-        unknown_protocol_type => Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("Unknown requested protocol: {unknown_protocol_type}"),
-        )),
+        COMMAND_TCP | COMMAND_UDP => {}
+        other => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("Unknown requested protocol: {other}"),
+            ));
+        }
+    }
+    let mut remote_location =
+        parse_remote_location_from_reader(&mut stream_reader, &mut tls_stream).await?;
+    let revocation = authenticator
+        .authorize_destination(
+            &user_uuid,
+            &mut remote_location,
+            &mut proxy_selector,
+            resolver,
+        )
+        .await?;
+    let unparsed_data = stream_reader.unparsed_data();
+    if instruction == COMMAND_TCP {
+        debug!("Creating VISION stream (Custom TLS) for flow: {}", flow);
+        let flow_stream: Box<dyn AsyncStream> = Box::new(VisionStream::new_server(
+            tls_stream,
+            user_uuid,
+            unparsed_data,
+        )?);
+
+        let stream: Box<dyn AsyncStream> =
+            if let Some(limiter) = authenticator.get_limiter(&user_uuid) {
+                Box::new(LimitedStream::new(flow_stream, limiter))
+            } else {
+                flow_stream
+            };
+
+        Ok(TcpServerSetupResult::TcpForward {
+            remote_location,
+            revocation,
+            stream,
+            need_initial_flush: false,
+            connection_success_response: None, // VisionStream will send VLESS response with first write
+            initial_remote_data: None,         // Data fed to VisionStream instead
+            proxy_selector: proxy_selector.clone(),
+        })
+    } else {
+        tls_stream.allow_streaming_reads();
+        write_all(&mut tls_stream, SERVER_RESPONSE_HEADER).await?;
+        let mut vless_stream =
+            VlessMessageStream::new(tls_stream).with_limiter(authenticator.get_limiter(&user_uuid));
+        if !unparsed_data.is_empty() {
+            vless_stream.feed_initial_read_data(unparsed_data)?;
+        }
+
+        Ok(TcpServerSetupResult::BidirectionalUdp {
+            remote_location,
+            revocation,
+            stream: Box::new(vless_stream),
+            need_initial_flush: false,
+            proxy_selector: proxy_selector.clone(),
+        })
     }
 }

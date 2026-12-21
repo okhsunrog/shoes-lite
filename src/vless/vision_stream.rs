@@ -1337,6 +1337,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn vision_checks_the_authenticated_destination_before_tcp_and_udp_forwarding() {
+        use crate::client_proxy_selector::ClientProxySelector;
+        use crate::resolver::{NativeResolver, Resolver};
+        #[derive(Debug)]
+        struct Deny;
+        #[async_trait::async_trait]
+        impl crate::vless::VlessAuthenticator for Deny {
+            fn authenticate(&self, uuid: &[u8; 16]) -> bool {
+                *uuid == [7; 16]
+            }
+            async fn authorize_destination(
+                &self,
+                uuid: &[u8; 16],
+                target: &mut crate::address::NetLocation,
+                _: &mut Arc<ClientProxySelector>,
+                _: &Arc<dyn Resolver>,
+            ) -> std::io::Result<Option<crate::tcp::tcp_handler::Revocation>> {
+                assert_eq!(*uuid, [7; 16]);
+                assert_eq!(target.to_string(), "10.66.66.2:3034");
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            }
+        }
+        for command in [1, 2] {
+            for backend in BACKENDS {
+                let (mut client, server) = connection_pair(backend);
+                let mut request = vec![0];
+                request.extend_from_slice(&[7; 16]);
+                if command == 1 {
+                    request.extend_from_slice(b"\x12\x0a\x10xtls-rprx-vision");
+                } else {
+                    request.push(0);
+                }
+                request.extend_from_slice(&[command, 11, 218, 1, 10, 66, 66, 2]);
+                let io = ScriptedIo {
+                    reads: VecDeque::from([encrypt(&mut client, &request).into()]),
+                };
+                let tls = CryptoTlsStream::new(io, server, Some(TlsDeframer::new()));
+                let resolver: Arc<dyn Resolver> = Arc::new(NativeResolver::new());
+                let result=super::super::vless_server_handler::setup_custom_tls_vision_vless_server_stream(
+                    tls,&Deny,true,Arc::new(ClientProxySelector::new(Vec::new())),&resolver,None
+                ).await;
+                assert!(matches!(result, Err(e) if e.kind()==std::io::ErrorKind::PermissionDenied));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn vision_target_plain_udp_preserves_preread_and_following_records() {
         use crate::client_proxy_selector::ClientProxySelector;
         use crate::resolver::{NativeResolver, Resolver};
