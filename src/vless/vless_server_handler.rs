@@ -345,7 +345,8 @@ where
 
             tls_stream.allow_streaming_reads();
             write_all(&mut tls_stream, SERVER_RESPONSE_HEADER).await?;
-            let mut vless_stream = VlessMessageStream::new(tls_stream);
+            let mut vless_stream = VlessMessageStream::new(tls_stream)
+                .with_limiter(authenticator.get_limiter(&user_uuid));
             if !unparsed_data.is_empty() {
                 vless_stream.feed_initial_read_data(unparsed_data)?;
             }

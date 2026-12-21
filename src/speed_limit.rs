@@ -99,7 +99,7 @@ impl Limiter {
         Self::new(f64::INFINITY)
     }
 
-    fn consume(&self, bytes: usize) -> Duration {
+    pub(crate) fn consume(&self, bytes: usize) -> Duration {
         let mut bucket = self.inner.bucket.lock().unwrap();
         bucket.update(Instant::now());
         bucket.consume(bytes as f64)

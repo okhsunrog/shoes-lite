@@ -7,7 +7,9 @@ use crate::async_stream::{
     AsyncFlushMessage, AsyncMessageStream, AsyncPing, AsyncReadMessage, AsyncShutdownMessage,
     AsyncStream, AsyncWriteMessage,
 };
+use crate::speed_limit::Limiter;
 use crate::util::allocate_vec;
+use tokio::time::{Sleep, sleep};
 
 pub struct VlessMessageStream<S> {
     stream: S,
@@ -16,6 +18,9 @@ pub struct VlessMessageStream<S> {
     pending_write: Vec<u8>,
     write_offset: usize,
     is_eof: bool,
+    limiter: Option<Limiter>,
+    read_delay: Option<Pin<Box<Sleep>>>,
+    write_delay: Option<Pin<Box<Sleep>>>,
 }
 
 impl<S: AsyncStream> VlessMessageStream<S> {
@@ -27,7 +32,15 @@ impl<S: AsyncStream> VlessMessageStream<S> {
             pending_write: Vec::with_capacity(65537),
             write_offset: 0,
             is_eof: false,
+            limiter: None,
+            read_delay: None,
+            write_delay: None,
         }
+    }
+
+    pub(super) fn with_limiter(mut self, limiter: Option<Limiter>) -> Self {
+        self.limiter = limiter;
+        self
     }
 
     pub fn feed_initial_read_data(&mut self, data: &[u8]) -> std::io::Result<()> {
@@ -50,6 +63,10 @@ impl<S: AsyncStream> AsyncReadMessage for VlessMessageStream<S> {
     ) -> Poll<Result<()>> {
         let this = self.get_mut();
 
+        if let Some(delay) = &mut this.read_delay {
+            std::task::ready!(delay.as_mut().poll(cx));
+            this.read_delay = None;
+        }
         if this.is_eof {
             return Poll::Ready(Ok(()));
         }
@@ -63,6 +80,14 @@ impl<S: AsyncStream> AsyncReadMessage for VlessMessageStream<S> {
                         return Poll::Ready(Err(Error::other(
                             "out_buf is too small to hold the message",
                         )));
+                    }
+                    // Charge completed payloads, including those read with the VLESS header.
+                    if let Some(limiter) = &this.limiter {
+                        limiter.record_read(payload_len);
+                        let wait = limiter.consume(payload_len);
+                        if !wait.is_zero() {
+                            this.read_delay = Some(Box::pin(sleep(wait)));
+                        }
                     }
                     out_buf.put_slice(&this.read_buf[2..total_len]);
                     if this.read_end_index > total_len {
@@ -123,6 +148,10 @@ impl<S: AsyncStream> AsyncWriteMessage for VlessMessageStream<S> {
             }
         }
 
+        if let Some(delay) = &mut this.write_delay {
+            std::task::ready!(delay.as_mut().poll(cx));
+            this.write_delay = None;
+        }
         if buf.len() > 65535 {
             return Poll::Ready(Err(Error::new(
                 ErrorKind::InvalidInput,
@@ -133,6 +162,13 @@ impl<S: AsyncStream> AsyncWriteMessage for VlessMessageStream<S> {
         this.pending_write
             .extend_from_slice(&(buf.len() as u16).to_be_bytes());
         this.pending_write.extend_from_slice(buf);
+        if let Some(limiter) = &this.limiter {
+            limiter.record_write(buf.len());
+            let wait = limiter.consume(buf.len());
+            if !wait.is_zero() {
+                this.write_delay = Some(Box::pin(sleep(wait)));
+            }
+        }
         this.write_offset = 0;
         Poll::Ready(Ok(()))
     }
@@ -195,3 +231,38 @@ impl<S: AsyncStream> AsyncPing for VlessMessageStream<S> {
 }
 
 impl<S: AsyncStream> AsyncMessageStream for VlessMessageStream<S> {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::poll_fn;
+
+    #[tokio::test]
+    async fn udp_charges_only_accepted_payloads_and_throttles_both_directions() {
+        let (socket, _peer) = tokio::io::duplex(128);
+        let limiter = Limiter::new(1.0);
+        let mut stream = VlessMessageStream::new(socket).with_limiter(Some(limiter.clone()));
+        stream.feed_initial_read_data(b"\0\x03dns\0\x01x").unwrap();
+        let mut bytes = [0; 8];
+        let mut out = ReadBuf::new(&mut bytes);
+        poll_fn(|cx| Pin::new(&mut stream).poll_read_message(cx, &mut out))
+            .await
+            .unwrap();
+        assert_eq!(out.filled(), b"dns");
+        poll_fn(|cx| Pin::new(&mut stream).poll_write_message(cx, b"pong"))
+            .await
+            .unwrap();
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(
+            Pin::new(&mut stream)
+                .poll_read_message(&mut cx, &mut out)
+                .is_pending()
+        );
+        assert!(
+            Pin::new(&mut stream)
+                .poll_write_message(&mut cx, b"again")
+                .is_pending()
+        );
+        assert_eq!(limiter.swap_counters(), (3, 4));
+    }
+}
